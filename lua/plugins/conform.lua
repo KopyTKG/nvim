@@ -28,6 +28,7 @@ return {
       graphql = { "prettier", "prettierd", stop_after_first = true },
       zig = { "zigfmt" },
       odin = { "odinfmt" },
+      kotlin = { "ktlint" },
     },
     default_format_opts = {
       lsp_format = "never",

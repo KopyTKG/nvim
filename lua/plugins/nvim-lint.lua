@@ -6,6 +6,7 @@ return {
 
     lint.linters_by_ft = {
       tex = { "chktex" },
+      kotlin = { "ktlint" },
     }
 
     vim.api.nvim_create_autocmd({ "BufWritePost" }, {

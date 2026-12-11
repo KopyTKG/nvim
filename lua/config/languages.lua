@@ -31,6 +31,10 @@ M.lsp_servers = {
   "graphql",
   "zls",
   "ols",
+  -- Kotlin + Kotlin Multiplatform: JetBrains' official IntelliJ-based server
+  -- (Mason "kotlin-lsp", binary `intellij-server`). Root override for KMP
+  -- multi-module projects lives in nvim-lspconfig.lua.
+  "kotlin_lsp",
 }
 
 -- Formatters installed by Mason.
@@ -43,6 +47,7 @@ M.formatters = {
   "black",
   "latexindent",
   "ols",
+  "ktlint", -- Kotlin formatter + linter (honours the project's .editorconfig)
 }
 
 -- DAP adapters installed by Mason.
@@ -84,6 +89,7 @@ M.treesitter = {
   "yaml", -- YAML / Ansible highlighting
   "toml",
   "just", -- justfile highlighting
+  "kotlin", -- .kt and .kts (Gradle Kotlin DSL)
 }
 
 return M

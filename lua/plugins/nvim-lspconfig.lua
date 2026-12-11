@@ -66,6 +66,19 @@ return {
         filetypes = { "graphql", "typescriptreact", "javascriptreact", "svelte" },
       })
 
+      -- Kotlin / KMP. Root on settings.gradle(.kts) first, so opening a file in
+      -- a submodule (shared/, composeApp/, androidApp/ ...) still attaches to
+      -- the whole Gradle build and sees commonMain/androidMain/iosMain source
+      -- sets. A lone build.gradle(.kts) / pom.xml is the fallback for
+      -- single-module projects.
+      vim.lsp.config("kotlin_lsp", {
+        root_markers = {
+          { "settings.gradle.kts", "settings.gradle" },
+          { "build.gradle.kts", "build.gradle", "pom.xml", "workspace.json" },
+          ".git",
+        },
+      })
+
       -- Enable all servers from the central config
       for _, server in ipairs(languages.lsp_servers) do
         vim.lsp.enable(server)
