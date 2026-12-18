@@ -56,7 +56,7 @@ This is a personal Neovim configuration using Lazy.nvim as the plugin manager. T
 - Formatter configs in `formatter/` directory:
   - `.prettierrc` - Prettier configuration
   - `stylua.toml` - Stylua configuration
-- Format on save enabled with 500ms timeout
+- Format on save enabled with 500ms timeout (Kotlin/ktlint is the exception: formatted async after save, since JVM startup alone exceeds 500ms)
 
 ### Key Plugin Configurations
 
@@ -119,6 +119,6 @@ When modifying this configuration:
 
 - The configuration automatically installs missing plugins on first launch
 - Mason will automatically install LSP servers and formatters on first launch
-- Format on save is enabled globally with a 500ms timeout
+- Format on save is enabled globally with a 500ms timeout, except Kotlin, which formats asynchronously after save
 - Treesitter highlighting is enforced across all buffers including Telescope previews
 - Lazygit integration is available via F12

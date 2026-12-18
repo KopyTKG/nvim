@@ -33,7 +33,18 @@ return {
     default_format_opts = {
       lsp_format = "never",
     },
-    format_on_save = { timeout_ms = 500 },
+    -- ktlint is a JVM tool: ~1s+ per run just to start, far past the 500ms
+    -- sync budget. Kotlin is therefore formatted asynchronously after the
+    -- write (conform saves the buffer again once the result is applied);
+    -- everything else stays synchronous on save.
+    format_on_save = function(bufnr)
+      if vim.bo[bufnr].filetype == "kotlin" then return nil end
+      return { timeout_ms = 500 }
+    end,
+    format_after_save = function(bufnr)
+      if vim.bo[bufnr].filetype ~= "kotlin" then return nil end
+      return {}
+    end,
     notify_on_error = false,
     formatters = {
       shfmt = {
