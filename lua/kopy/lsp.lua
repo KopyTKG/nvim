@@ -1,3 +1,14 @@
+-- How diagnostics are shown. Since Neovim 0.11 the message text is off by
+-- default (only a sign in the gutter and an underline), which makes errors
+-- easy to miss: show it at the end of the line, worst first.
+vim.diagnostic.config {
+  virtual_text = { spacing = 2, source = "if_many" },
+  severity_sort = true,
+  underline = true,
+  signs = true,
+  float = { border = "rounded", source = true },
+}
+
 -- Keymaps for LSP
 -- [<leader>a] Go to previous diagnostic message
 vim.keymap.set(
