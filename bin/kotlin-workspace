@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Generate workspace.json for JetBrains' kotlin-lsp from a Kotlin CLI (Amper)
+project (project.yaml + module.yaml), so the language server knows every
+module's real classpath: androidx, Compose, coroutines, the Android SDK.
+
+kotlin-lsp imports Gradle, Maven and JPS builds, plus this generic
+workspace.json. It cannot read project.yaml, so without the file it indexes
+only your own sources: no library completion, unresolved imports.
+
+The classpath is read from the CLI's own compile-task records in
+build/incremental.state, so build the project once first (`kotlin build`),
+and run this again after changing dependencies. Then restart the server
+(`:lsp restart` in Neovim).
+
+Modules written, for each CLI module:
+  <module>             src/ + test/: shared code. Single-platform modules
+                       (an android/app, a jvm/app) are just this.
+  <module>.<platform>  src@<platform>/ + test@<platform>/, depends on <module>
+                       so expect/actual pairs resolve.
+Shared code gets the JVM build of multiplatform libraries (compose-desktop,
+coroutines-jvm, ...) when the module targets the JVM: right for completion
+and navigation, and it never offers Android-only APIs there.
+
+Usage: kotlin-workspace [project dir]   (default: the current directory)
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+STATE_RE = re.compile(r"^_(?P<module>.+?)_compile(?P<plat>Android|Jvm)(?P<test>Test|AndroidTest)?(?:Debug|Release)?-[0-9a-f]+$")
+
+
+def die(msg):
+    sys.exit(f"kotlin-workspace: {msg}")
+
+
+def find_root(start: Path) -> Path:
+    for d in [start, *start.parents]:
+        if (d / "project.yaml").is_file():
+            return d
+    die(f"no project.yaml in {start} or above (not a Kotlin CLI project)")
+
+
+def load_states(root: Path):
+    """{(module, platform, 'main'|'test'): state}, newest record per task."""
+    state_dir = root / "build" / "incremental.state"
+    if not state_dir.is_dir():
+        die(f"{state_dir} missing: build the project once (kotlin build)")
+    found = {}
+    for f in state_dir.iterdir():
+        m = STATE_RE.match(f.name)
+        if not m or not f.is_file():
+            continue
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        key = (m["module"], m["plat"].lower(), "test" if m["test"] else "main")
+        mtime = f.stat().st_mtime
+        if key not in found or mtime > found[key][0]:
+            found[key] = (mtime, data)
+    if not found:
+        die("no compile tasks recorded: build the project once (kotlin build)")
+    return {k: v[1] for k, v in found.items()}
+
+
+def plugins_of(state):
+    """Compiler plugins (Compose, serialization, ...): ([jars], [options])."""
+    try:
+        conf = json.loads(state["inputValues"].get("plugins.config") or "[]")
+    except ValueError:
+        conf = []
+    jars, opts = [], []
+    for p in conf:
+        art = p.get("coordinates", {}).get("artifactId", "")
+        ver = p.get("coordinates", {}).get("version", "")
+        for f in state.get("inputFilesState", {}):
+            if f.endswith(f"/{art}-{ver}.jar"):
+                jars.append(f)
+        for o in p.get("options", []):
+            opts.append(f"plugin:{p['id']}:{o['name']}={o['value']}")
+    return jars, opts
+
+
+def main():
+    start = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path.cwd().resolve()
+    root = find_root(start)
+    states = load_states(root)
+
+    modules = sorted({k[0] for k in states})
+    plats_of = {m: sorted({k[1] for k in states if k[0] == m}) for m in modules}
+    any_state = next(iter(states.values()))
+    iv = any_state.get("inputValues", {})
+    jdk_home, jdk_version = iv.get("jdk.home"), iv.get("jdk.version", "")
+    try:
+        settings = json.loads(iv.get("user.settings") or "{}")
+    except ValueError:
+        settings = {}
+    kotlin = settings.get("kotlin", {})
+    jvm_target = str(settings.get("jvmRelease") or 17)
+
+    plugin_jars, plugin_opts = set(), []
+    for st in states.values():
+        j, o = plugins_of(st)
+        plugin_jars.update(j)
+        plugin_opts += [x for x in o if x not in plugin_opts]
+
+    def classpath(mod, plat, scope):
+        st = states.get((mod, plat, scope))
+        if not st:
+            return []
+        own = f"/build/artifacts/"
+        return [p for p in st.get("inputFilesState", {})
+                if p.endswith(".jar") and own not in p and p not in plugin_jars and Path(p).exists()]
+
+    def uses(mod, other):
+        """Does `mod` compile against CLI module `other`?"""
+        mark = f"/build/artifacts/CompiledJvmArtifact/{other}"
+        return any(mark in p for k, st in states.items() if k[0] == mod
+                   for p in st.get("inputFilesState", {}))
+
+    def is_multi(mod):
+        d = root / mod
+        return len(plats_of[mod]) > 1 or any((d / f"src@{p}").is_dir() for p in plats_of[mod])
+
+    def ide_names(mod, plat):
+        """IDE modules a consumer on `plat` sees for CLI module `mod`."""
+        if is_multi(mod) and ((root / mod / f"src@{plat}").is_dir() or (root / mod / f"test@{plat}").is_dir()):
+            return [mod, f"{mod}.{plat}"]
+        return [mod]
+
+    libraries = {}
+
+    def dep_list(jars_main, jars_test, module_deps):
+        out = [{"type": "inheritedSdk"}, {"type": "moduleSource"}]
+        out += [{"type": "module", "name": n, "scope": "compile", "isExported": False, "isTestJar": False}
+                for n in module_deps]
+        seen = set()
+        for scope, jars in (("compile", jars_main), ("test", jars_test)):
+            for j in jars:
+                if j in seen:
+                    continue
+                seen.add(j)
+                libraries.setdefault(j, f"jar:{Path(j).name}:{len(libraries)}")
+                out.append({"type": "library", "name": libraries[j], "scope": scope, "isExported": False})
+        return out
+
+    def src_roots(base, *pairs):
+        return [{"path": str(base / rel), "type": typ}
+                for rel, typ in pairs if (base / rel).is_dir()]
+
+    # Generated sources (Compose resources' Res, accessors, ...) live in
+    # build/generated/<module>/<fragment>/...; fragment is common/main,
+    # commonTest/test, <platform> or <platform>Test.
+    generated = {}  # (ide module, "main"|"test") -> [dirs]
+    gen_root = root / "build" / "generated"
+    for (mod, _plat, _scope), st in states.items():
+        for p in st.get("inputFiles", []):
+            path = Path(p)
+            if not path.is_dir() or gen_root not in path.parents:
+                continue
+            parts = path.relative_to(gen_root).parts
+            if len(parts) < 2 or parts[0] != mod:
+                continue
+            frag = parts[1]
+            scope = "test" if frag.endswith("Test") or frag == "test" else "main"
+            frag = frag[:-4] if frag.endswith("Test") else frag
+            name = mod if frag in ("common", "main", "test", "") or not is_multi(mod) else f"{mod}.{frag}"
+            lst = generated.setdefault((name, scope), [])
+            if p not in lst:
+                lst.append(p)
+
+    def gen_roots(name):
+        return [{"path": p, "type": "java-source" if scope == "main" else "java-test", "generated": True}
+                for scope in ("main", "test") for p in generated.get((name, scope), [])]
+
+    def compiler_args():
+        args = {"jvmTarget": jvm_target, "multiPlatform": True,
+                "pluginClasspaths": sorted(plugin_jars), "pluginOptions": plugin_opts}
+        if kotlin.get("languageVersion"):
+            args["languageVersion"] = kotlin["languageVersion"]
+        if kotlin.get("apiVersion"):
+            args["apiVersion"] = kotlin["apiVersion"]
+        if kotlin.get("optIns"):
+            args["optIn"] = kotlin["optIns"]
+        return "J" + json.dumps(args)
+
+    ide_modules, kotlin_settings = [], []
+
+    def add(name, roots, deps, depends_on):
+        roots = roots + gen_roots(name)
+        ide_modules.append({
+            "name": name, "type": "JAVA_MODULE", "dependencies": deps,
+            "contentRoots": [{"path": r["path"], "sourceRoots": [r]} for r in roots],
+        })
+        kotlin_settings.append({
+            "name": "Kotlin", "module": name,
+            "sourceRoots": [r["path"] for r in roots], "configFileItems": [],
+            "useProjectSettings": False, "implementedModuleNames": [],
+            "dependsOnModuleNames": depends_on, "additionalVisibleModuleNames": [],
+            "sourceSetNames": [], "isTestModule": False, "externalProjectId": "",
+            "isHmppEnabled": True, "pureKotlinSourceFolders": [r["path"] for r in roots],
+            "kind": "default", "compilerArguments": compiler_args(),
+            "externalSystemRunTasks": [], "version": 5, "flushNeeded": False,
+            # null: derived from compilerArguments' jvmTarget. "" would mean
+            # the default JVM 1.8 platform and break inlining of newer libs.
+            "targetPlatform": None, "productionOutputPath": None, "testOutputPath": None,
+            "additionalArguments": None, "scriptTemplates": None,
+            "scriptTemplatesClasspath": None, "outputDirectoryForJsLibraryFiles": None,
+        })
+
+    for mod in modules:
+        d = root / mod
+        plats = plats_of[mod]
+        common_plat = "jvm" if "jvm" in plats else plats[0]
+
+        def consumed(plat):
+            return [n for other in modules if other != mod and uses(mod, other)
+                    for n in ide_names(other, plat)]
+
+        if not is_multi(mod):
+            add(mod, src_roots(d, ("src", "java-source"), ("test", "java-test")),
+                dep_list(classpath(mod, plats[0], "main"), classpath(mod, plats[0], "test"),
+                         consumed(plats[0])), [])
+            continue
+
+        add(mod, src_roots(d, ("src", "java-source"), ("test", "java-test")),
+            dep_list(classpath(mod, common_plat, "main"), classpath(mod, common_plat, "test"),
+                     [n for n in consumed(common_plat) if "." not in n]), [])
+        for plat in plats:
+            roots = src_roots(d, (f"src@{plat}", "java-source"), (f"test@{plat}", "java-test"))
+            if roots:
+                add(f"{mod}.{plat}", roots,
+                    dep_list(classpath(mod, plat, "main"), classpath(mod, plat, "test"),
+                             [mod, *consumed(plat)]), [mod])
+
+    ws = {
+        "modules": ide_modules,
+        "libraries": [{"name": n, "type": "java-imported", "roots": [{"path": j, "type": "CLASSES"}]}
+                      for j, n in libraries.items()],
+        "sdks": ([{"name": "jdk", "type": "JavaSDK", "version": jdk_version, "homePath": jdk_home,
+                   "roots": [], "additionalData": ""}] if jdk_home else []),
+        "kotlinSettings": kotlin_settings,
+        "javaSettings": [],
+    }
+    out = root / "workspace.json"
+    out.write_text(json.dumps(ws, indent=1) + "\n")
+    print(f"wrote {out}: {len(ide_modules)} modules, {len(libraries)} jars")
+
+
+if __name__ == "__main__":
+    main()

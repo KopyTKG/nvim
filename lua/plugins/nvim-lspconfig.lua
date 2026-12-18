@@ -71,13 +71,43 @@ return {
       -- the whole Gradle build and sees commonMain/androidMain/iosMain source
       -- sets. A lone build.gradle(.kts) / pom.xml is the fallback for
       -- single-module projects.
+      --
+      -- Kotlin CLI (Amper: project.yaml + module.yaml) projects: kotlin-lsp
+      -- can't read those, so it would see no libraries at all. bin/kotlin-workspace
+      -- turns the CLI's recorded classpaths into the workspace.json the server
+      -- does import; it runs before every server start (it takes ~0.1s), so
+      -- the file follows the last `kotlin build`. :KotlinWorkspace redoes it
+      -- and restarts the server, after a build that changed dependencies.
+      local kotlin_workspace = vim.fn.stdpath "config" .. "/bin/kotlin-workspace"
+      local function gen_kotlin_workspace(root)
+        if not root or vim.fn.filereadable(root .. "/project.yaml") == 0 then return false end
+        local r = vim.system({ kotlin_workspace, root }, { text = true }):wait()
+        if r.code ~= 0 then
+          vim.notify(vim.trim(r.stderr ~= "" and r.stderr or r.stdout), vim.log.levels.WARN)
+        end
+        return r.code == 0
+      end
+
       vim.lsp.config("kotlin_lsp", {
         root_markers = {
-          { "settings.gradle.kts", "settings.gradle" },
+          { "settings.gradle.kts", "settings.gradle", "project.yaml" },
           { "build.gradle.kts", "build.gradle", "pom.xml", "workspace.json" },
           ".git",
         },
+        before_init = function(_, config)
+          gen_kotlin_workspace(config.root_dir)
+        end,
       })
+
+      vim.api.nvim_create_user_command("KotlinWorkspace", function()
+        local clients = vim.lsp.get_clients { name = "kotlin_lsp" }
+        local root = clients[1] and clients[1].root_dir or vim.fs.root(0, "project.yaml")
+        if not gen_kotlin_workspace(root) then
+          vim.notify("KotlinWorkspace: not a Kotlin CLI project (no project.yaml)", vim.log.levels.WARN)
+          return
+        end
+        vim.cmd "lsp restart kotlin_lsp"
+      end, { desc = "Regenerate workspace.json for a Kotlin CLI project and restart kotlin-lsp" })
 
       -- Enable all servers from the central config
       for _, server in ipairs(languages.lsp_servers) do
